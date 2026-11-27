@@ -1,7 +1,7 @@
 //! Type registry + per-type serde verbs + flat (de)serialization.
 //!
 //! Components are (de)serialized through monomorphized fn pointers keyed by
-//! short type name — zero reflection, no `bevy_archive` dependency. The one
+//! short type name through bevy_archive codecs and its fused command buffer. The one
 //! reference edge, `ChildOf`, is stored as a `u32` index and rebuilt through a
 //! `u32 -> Entity` remap.
 
@@ -15,7 +15,27 @@ use crate::bind::{NameTag, PrefabEntityId, Refs};
 use crate::format::{EntityRecord, Local, Net, Pins, PrefabClass, Snapshot, Use};
 use crate::subst::{is_param_symbol, lookup_param_path, param_name, try_resolve_globals};
 
-use bevy_archive::bevy_registry::SnapshotRegistry;
+use bevy_archive::bevy_cmdbuffer::HarvardCommandBuffer;
+use bevy_archive::bevy_registry::{SnapshotFactory, SnapshotRegistry};
+
+/// Decode directly into the archive queue's arena. Consecutive component
+/// writes for one entity become a single insert_by_ids operation at apply.
+fn queue_component(
+    buffer: &mut HarvardCommandBuffer,
+    world: &mut World,
+    entity: Entity,
+    factory: &SnapshotFactory,
+    value: &serde_json::Value,
+) -> Result<(), String> {
+    let id = (factory.register)(world);
+    let arena = buffer.data_bump() as *const _;
+    // Same arena lifetime pattern as bevy_archive's snapshot loader: the
+    // buffer stays in place; insert_box only records the arena-owned payload.
+    // apply/drop consumes it before the buffer and its arena are released.
+    let payload = (factory.js_value.dyn_ctor)(value, unsafe { &*arena })?;
+    buffer.insert_box(entity, id, payload);
+    Ok(())
+}
 
 const PREFAB_DATA_COMPONENTS: &[&str] = &["Use", "Local", "Net", "Pins", "Refs", "NameTag"];
 const STRUCTURAL_COMPONENTS: &[&str] = &["ChildOf"];
@@ -273,21 +293,26 @@ impl PrefabRegistry {
             let mut id_map = HashMap::new();
 
             for record in &class.body {
-                let mut e_mut = self.prefab_world.spawn_empty();
-                let e = e_mut.id();
-                id_map.insert(record.id, e);
-                e_mut.insert(crate::bind::PrefabEntityId {
-                    instance: root,
-                    local: record.id,
-                });
+                id_map.insert(record.id, self.prefab_world.spawn_empty().id());
             }
 
+            self.prefab_world.register_component::<PrefabEntityId>();
+            self.prefab_world.register_component::<ChildOf>();
+            let mut buffer = HarvardCommandBuffer::new();
             for record in &class.body {
                 let e = id_map[&record.id];
+                buffer.insert_generic(
+                    &self.prefab_world,
+                    e,
+                    PrefabEntityId {
+                        instance: root,
+                        local: record.id,
+                    },
+                );
 
                 if let Some(parent_id) = record.parent {
                     if let Some(&parent_e) = id_map.get(&parent_id) {
-                        self.prefab_world.entity_mut(e).insert(ChildOf(parent_e));
+                        buffer.insert_generic(&self.prefab_world, e, ChildOf(parent_e));
                     } else {
                         return Err(format!(
                             "prefab '{name}' record {}: parent id {parent_id} not found",
@@ -295,7 +320,7 @@ impl PrefabRegistry {
                         ));
                     }
                 } else {
-                    self.prefab_world.entity_mut(e).insert(ChildOf(root));
+                    buffer.insert_generic(&self.prefab_world, e, ChildOf(root));
                 }
 
                 for (comp_name, comp_val) in &record.components {
@@ -319,7 +344,8 @@ impl PrefabRegistry {
                             record.id
                         ));
                     };
-                    let res = (factory.js_value.import)(&mut_val, &mut self.prefab_world, e);
+                    let res =
+                        queue_component(&mut buffer, &mut self.prefab_world, e, factory, &mut_val);
                     if res.is_err() && !has_param {
                         return Err(format!(
                             "record {}: component '{}' error",
@@ -329,6 +355,7 @@ impl PrefabRegistry {
                 }
             }
 
+            buffer.apply(&mut self.prefab_world);
             self.prefab_world
                 .entity_mut(root)
                 .insert(ParameterMapping { overrides });
@@ -517,32 +544,35 @@ impl PrefabRegistry {
         for r in snap {
             map.insert(r.id, world.spawn_empty().id());
         }
-        if let Some(first) = snap.first() {
-            let instance = map[&first.id];
-            for record in snap {
-                world.entity_mut(map[&record.id]).insert(PrefabEntityId {
-                    instance,
-                    local: record.id,
-                });
-            }
-        }
+        world.register_component::<PrefabEntityId>();
+        world.register_component::<ChildOf>();
+        let mut buffer = HarvardCommandBuffer::new();
         for r in snap {
             let e = map[&r.id];
+            buffer.insert_generic(
+                world,
+                e,
+                PrefabEntityId {
+                    instance: map[&snap[0].id],
+                    local: r.id,
+                },
+            );
             for (name, v) in &r.components {
                 let Some(factory) = self.archive_registry.entries.get(name.as_str()) else {
                     return Err(format!("record {}: unknown component '{name}'", r.id));
                 };
-                (factory.js_value.import)(v, world, e)
+                queue_component(&mut buffer, world, e, factory, v)
                     .map_err(|err| format!("record {} component '{name}': {err}", r.id))?;
             }
             if let Some(p) = r.parent {
                 if let Some(&pe) = map.get(&p) {
-                    world.entity_mut(e).insert(ChildOf(pe));
+                    buffer.insert_generic(world, e, ChildOf(pe));
                 } else {
                     return Err(format!("record {}: parent id {p} not found", r.id));
                 }
             }
         }
+        buffer.apply(world);
         Ok(map)
     }
 }
@@ -563,4 +593,40 @@ pub fn collect_subtree(world: &World, root: Entity) -> Vec<Entity> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod fusion_tests {
+    use super::*;
+    use bevy_ecs::{lifecycle::HookContext, world::DeferredWorld};
+    use serde::{Deserialize, Serialize};
+    #[derive(Component, Clone, Serialize, Deserialize)]
+    #[component(on_add = observes_complete_record)]
+    struct Probe(u32);
+    #[derive(Component, Clone, Serialize, Deserialize)]
+    struct Payload(String);
+    #[derive(Resource, Default)]
+    struct Seen(bool);
+    fn observes_complete_record(mut world: DeferredWorld, context: HookContext) {
+        let complete = world.get::<Payload>(context.entity).is_some()
+            && world.get::<PrefabEntityId>(context.entity).is_some();
+        world.resource_mut::<Seen>().0 = complete;
+    }
+    #[test]
+    fn record_enters_world_as_one_complete_layout() {
+        let mut registry = PrefabRegistry::default();
+        registry.register::<Probe>().register::<Payload>();
+        let mut world = World::new();
+        world.init_resource::<Seen>();
+        let before = world.archetypes().len();
+        let snapshot = serde_json::from_value(serde_json::json!([
+            {"id":7,"components":{"Probe":42,"Payload":"owned payload"}}
+        ]))
+        .unwrap();
+        let map = registry.try_rebuild(&snapshot, &mut world).unwrap();
+        assert!(world.resource::<Seen>().0, "on_add sees the whole record");
+        assert_eq!(world.archetypes().len(), before + 1);
+        assert_eq!(world.get::<Payload>(map[&7]).unwrap().0, "owned payload");
+        assert_eq!(world.get::<Probe>(map[&7]).unwrap().0, 42);
+    }
 }
